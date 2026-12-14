@@ -4,6 +4,14 @@ Profit-switching **custom miner for HiveOS**. You add it to a flight sheet like
 any miner; it runs the real miners (KRig, …) itself, mines the most profitable
 of your coins, and shows the usual stats in HiveOS.
 
+> **Fork — [Franzferdinan51/hiveswitch](https://github.com/Franzferdinan51/hiveswitch).**
+> This fork of [Niko-F/hiveswitch](https://github.com/Niko-F/hiveswitch) adds an agent
+> control plane (see [Fork additions](#fork-additions-franzferdinan51hiveswitch--agent-controls-v120))
+> and changes three defaults: the developer fee is **off** (`option devfee=on` re-enables
+> it, code unchanged), self-update tracks **this fork's** releases, and auto-update is
+> **off** unless `option auto_update=on`. Everything else in this document is upstream's
+> and still applies.
+
 - **No HiveOS API token** — works on free farms (HiveOS blocks API keys on them).
 - One Python file + the 4 HiveOS hook scripts, standard library only (stock HiveOS Python 3.10).
 - Profit = your hashrate × WhatToMine network data − pool fee − miner fee − rejected shares − electricity (optional), compared in BTC and shown in $/day (or €, £, BTC, sat; per hour, day, week or month).
@@ -13,11 +21,11 @@ of your coins, and shows the usual stats in HiveOS.
   at once after an NVIDIA GPU error (`Xid`).
 - **OC per algorithm** (NVIDIA): applies your OC when it mines another algo than the flight sheet's.
 - **Pool failover**: switches to a backup pool when the pool stops working, and goes back later.
-- **Auto-update**: install once with a fixed URL, new releases are installed automatically.
+- **Auto-update**: install once with a fixed URL, new releases are installed automatically. *(Fork: tracks this fork's releases and is off by default.)*
 - **Automatic OC tuning** per GPU (`option autotune=on`): finds what each algo needs and the
   limit of each card, steps back by itself after a GPU error. Profitability history, and a set of
   [commands](#commands) to see what it does.
-- 1 % [developer fee](#developer-fee) to support the project.
+- 1 % [developer fee](#developer-fee) to support the project. *(Fork: off by default.)*
 
 > **Set your electricity price** (`option power_cost=0.15`, per kWh, in the currency of `unit`)
 > if you pay for it. hiveswitch then ranks the coins on what you really earn after electricity,
@@ -59,7 +67,7 @@ Miner: **Custom** → *Setup miner config*:
 | Field | Value |
 |---|---|
 | Miner name | `hiveswitch` |
-| Installation URL | `https://github.com/Niko-F/hiveswitch/releases/latest/download/hiveswitch.tar.gz` |
+| Installation URL | `https://github.com/Franzferdinan51/hiveswitch/releases/latest/download/hiveswitch.tar.gz` |
 | Hash algorithm | `pearlhash` (the algo whose OC the flight sheet holds) |
 | Wallet and worker template | your wallet / account, e.g. `krxXXXX/%WORKER_NAME%` |
 | Pool URL | e.g. `stratum+ssl://prl-eu.kryptex.network:8048` |
@@ -563,18 +571,21 @@ on the next pool of the coin, and logs it (plus a HiveOS message).
 
 ## Auto-update
 
-The installation URL above never changes. hiveswitch then updates itself:
+The installation URL above never changes. When auto-update is enabled (fork: off by
+default), hiveswitch then updates itself:
 
 - when the miner starts and once a day (or at the interval of `option auto_update=6h`), it asks GitHub for the latest release of
-  `Niko-F/hiveswitch` (pre-releases are ignored);
+  `Franzferdinan51/hiveswitch` — this fork (pre-releases are ignored);
 - if it is newer, it downloads `hiveswitch-<version>.tar.gz`, checks its SHA-256
   against the one published by GitHub (`sha256 OK` in the log), replaces its own files
   (your flight sheet settings are kept), deletes the archives of older versions and
   restarts the miner;
 - it never downgrades, and does not retry a failed update for 6 hours.
 
-To stay on the installed version, add a line `option auto_update=off` to *Extra config*. To pin a version entirely, use its versioned URL instead,
-e.g. `https://github.com/Niko-F/hiveswitch/releases/download/v1.0.0/hiveswitch-1.0.0.tar.gz`.
+In this fork auto-update is **off by default**; to enable it, add `option auto_update=on`
+(or an interval like `option auto_update=6h`) to *Extra config*. To pin a version
+entirely, use its versioned URL instead,
+e.g. `https://github.com/Franzferdinan51/hiveswitch/releases/download/v1.2.0/hiveswitch-1.2.0.tar.gz`.
 
 ## Files on the rig
 
@@ -593,6 +604,10 @@ Attach **both** archives to a GitHub release (not a pre-release): the fixed name
 serves new installs, the versioned one the auto-update.
 
 ## Developer fee
+
+> **Fork:** the developer fee is **off by default** in this fork. The code is unchanged
+> from upstream; `option devfee=on` in *Extra config* turns it back on. The description
+> below is upstream's, for when it is enabled.
 
 hiveswitch mines 1 % of the time for the developer, in a short slot every 2 hours (about
 72 s), to support the project. Slots are written to the log and shown in `/status`.
