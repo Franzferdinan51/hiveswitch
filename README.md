@@ -603,6 +603,77 @@ coin (on the developer's Kryptex account) or a zpool algo (paid in BTC to the de
 The slot never switches you to another algo: on other coins (other pools, and QUAI on Kryptex,
 which pays only to a QUAI wallet) there is no fee slot. The log lists these coins at start.
 
+## Fork additions (Franzferdinan51/hiveswitch) — agent controls, v1.2.0
+
+> Upstream is **Niko-F/hiveswitch**. Everything in this section is **fork-only** (v1.2.0, based on
+> v1.1.17) and is not in upstream. With no control command ever used, mining decisions are unchanged;
+> the dev-fee and auto-update defaults differ from upstream (see below).
+
+A small local control plane lets a script or agent steer the running daemon. It is loopback-only
+(`127.0.0.1:40210`), like the rest of the API. Mutations follow the existing GET-with-query pattern
+(the new `POST /control` is the only POST):
+
+| Command | Effect |
+|---|---|
+| `cmd=switch&coin=KEY` | Force a switch to KEY at the next decision tick (one-shot; clears any pending candidate) |
+| `cmd=pause` / `cmd=resume` | Stop / resume applying switches (mining continues; decisions are still computed and logged) |
+| `cmd=set&key=…&value=…` | Runtime override: `threshold_pct` (>0), `confirm_minutes` (≥0), `min_hold_minutes` (≥0), `power_cost` (≥0) |
+| `cmd=clear_overrides` | Drop all overrides, back to the flight sheet values |
+| `cmd=ban&coin=KEY` / `cmd=unban&coin=KEY` | Runtime ban list (on top of `option ban`); banned coins are never switch candidates |
+| `cmd=report` | One-line summary: current coin, hashrate, top candidate and its lead %, paused or not |
+
+```bash
+curl 'http://127.0.0.1:40210/control?cmd=switch&coin=RVN'
+curl 'http://127.0.0.1:40210/control?cmd=pause'
+curl 'http://127.0.0.1:40210/control?cmd=set&key=threshold_pct&value=10'
+curl -X POST -H 'Content-Type: application/json' -d '{"cmd":"ban","coin":"XEL"}' http://127.0.0.1:40210/control
+curl 'http://127.0.0.1:40210/control?cmd=report'
+```
+
+`/status` gained (additive): `current`, `paused`, `overrides`, `banned`, `last_decision`
+(`coin`/`reason`/`ts` of the last decision) and `endpoints`.
+
+**CLI:** `hs --switch RVN`, `hs --pause`, `hs --resume`, `hs --set threshold_pct=10`,
+`hs --clear-overrides`, `hs --ban XEL`, `hs --unban XEL`, `hs --report`.
+
+**Optional token:** set `option agent_token=…` in Extra config and `/control` then requires that
+token (`token` query param or `X-HS-Token` header; wrong/missing → 403). Read-only endpoints are
+unaffected. Loopback-only still applies — the token is defense in depth for shared rigs. The CLI and
+MCP wrapper read it from the `HIVESWITCH_AGENT_TOKEN` environment variable.
+
+**MCP wrapper:** `tools/hiveswitch-mcp.py` is a stdlib-only MCP server over stdio
+(`hiveswitch_status`, `hiveswitch_profit`, `hiveswitch_history`, `hiveswitch_switch`,
+`hiveswitch_pause`, `hiveswitch_resume`, `hiveswitch_set`, `hiveswitch_ban`, `hiveswitch_unban`,
+`hiveswitch_bench`; port from `HIVESWITCH_API_PORT`):
+
+```json
+{
+  "mcpServers": {
+    "hiveswitch": {
+      "command": "python3",
+      "args": ["/path/to/hiveswitch/tools/hiveswitch-mcp.py"],
+      "env": {"HIVESWITCH_API_PORT": "40210", "HIVESWITCH_AGENT_TOKEN": "optional"}
+    }
+  }
+}
+```
+
+**Pause, force and ban semantics:** `cmd=pause` holds *every* switch application — a decided switch,
+a pending agent `cmd=switch`, and a configured `force_coin` alike — until `cmd=resume`; a pending
+forced switch stays pending across the pause and applies on resume (the very first start, when no
+miner is running yet, is not a switch and still happens). `cmd=switch` to a coin in the effective
+banned set (config `option ban` plus runtime bans) is rejected with an error instead of switching.
+
+**Dev fee off by default (fork change):** upstream mines the developer fee slot (1% of mining time)
+by default; this fork ships it **off** — the fee scheduler never starts a fee period and mining is
+100% yours. All fee code is kept unchanged from upstream: set `option devfee=on` in Extra config to
+re-enable exactly the upstream behaviour. `/status` reports it as `devfee.enabled`.
+
+**Self-update (fork change):** updates now track releases of **Franzferdinan51/hiveswitch** (this
+fork), and auto-update is **off by default**: it runs only when the config explicitly sets
+`option auto_update=on` (or an interval such as `auto_update=6h`). The update mechanism itself is
+unchanged from upstream.
+
 ## License
 
 MIT

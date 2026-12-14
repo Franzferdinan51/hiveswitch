@@ -524,6 +524,7 @@ class DaemonFailover(unittest.TestCase):
             json.dump({"flight_sheet": {"url": "stratum+ssl://prl-eu.kryptex.network:8048", "user": "krx/w",
                                         "algo": "pearlhash"}, "extra": "", "meta": ""}, f)
         self.d = hs.Daemon(cfg, 0)
+        self.d.dev_fee_enabled = True  # these tests exercise the upstream fee path (fork default is now off)
         self.d.state["current"] = None
 
     def tearDown(self):
@@ -725,6 +726,7 @@ class Benchmark(unittest.TestCase):
                                         "algo": "pearlhash"}, "extra": json.dumps(extra),
                        "meta": '{"custom": {"coin": "PRL"}}'}, f)
         self.d = hs.Daemon(self.cfg, 0)
+        self.d.dev_fee_enabled = True  # fee-path tests below (fork default is now off)
 
     def tearDown(self):
         hs.DATA_DIR, hs.Child, hs.ensure_miner, hs.hive_message, hs.gpu_signature, hs.time.time = self.saved
@@ -1165,6 +1167,7 @@ class DaemonOverclock(unittest.TestCase):
                                         "algo": "pearlhash"}, "extra": json.dumps(extra),
                        "meta": '{"custom": {"coin": "PRL"}}'}, f)
         self.d = hs.Daemon(cfg, 0)
+        self.d.dev_fee_enabled = True  # these tests exercise the upstream fee path (fork default is now off)
 
     def tearDown(self):
         (hs.DATA_DIR, hs.Child, hs.ensure_miner, hs.hive_message, hs.gpu_signature, hs.apply_oc,
@@ -1224,6 +1227,16 @@ class DaemonOverclock(unittest.TestCase):
         self.assertAlmostEqual(d.fee.s["paid"], 50.0)
         self.assertEqual(d.fee.s["slots"], 0)
         self.assertFalse(d.fee.due())
+
+    def test_dev_fee_default_off_fresh_daemon(self):
+        d = hs.Daemon(os.path.join(self.tmp, "config.json"), 0)  # no devfee option: fork default off
+        self.assertFalse(d.dev_fee_enabled)
+        d.start("PRL", "test")
+        d.start_fee(FakeChild.now)
+        self.assertFalse(d.in_fee)
+        d.dev_fee_enabled = True  # option devfee=on: upstream behaviour, the fee slot engages
+        d.start_fee(FakeChild.now)
+        self.assertTrue(d.in_fee)
 
     def test_oc_table(self):
         d = self.d
@@ -1347,7 +1360,7 @@ oc pearlhash core=180 core_lock=1860,1875,1875,1875 mem_lock=810 pl=280
 
 
     def test_auto_update_interval(self):
-        self.assertEqual(hs.update_interval(None), 24 * 3600)
+        self.assertEqual(hs.update_interval(None), 0)  # fork default: auto-update off unless explicitly enabled
         self.assertEqual(hs.update_interval("on"), 24 * 3600)
         self.assertEqual(hs.update_interval(True), 24 * 3600)
         self.assertEqual(hs.update_interval("off"), 0)
@@ -3436,6 +3449,370 @@ class StuckGpu(unittest.TestCase):
                 self.assertLogs(hs.log, "WARNING") as logs:
             self.assertFalse(hs.apply_oc({"core_lock": "1500", "pl": "280"}, "test"))
         self.assertTrue(any("partly applied" in x for x in logs.output))
+
+
+class AgentControl(unittest.TestCase):
+    """cmd=control (agent controls, fork v1.2.0): /control, overrides, bans, token."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        d = hs.Daemon.__new__(hs.Daemon)
+        d.coins = {"AAA": {"algo": "kawpow", "miner": "srbminer", "hashrate_hs": 1e8, "urls": ["u"]},
+                   "BBB": {"algo": "etchash", "miner": "srbminer", "hashrate_hs": 2e8, "urls": ["u"]}}
+        d.banned, d.ban = {}, set()
+        d.child, d.ranking, d.last_decision = None, None, None
+        d.state = {"measured": {}, "current": "AAA", "candidate": "BBB", "candidate_since": 1}
+        d.state_path = os.path.join(self.tmp, "state.json")
+        d.threshold, d.confirm, d.hold, d.power_cost = 5.0, 30, 60, 0.0
+        d.base_threshold, d.base_confirm, d.base_hold, d.base_power_cost = 5.0, 30, 60, 0.0
+        d.agent_token = None
+        d.force = None
+        d.dev_fee_enabled = False
+        d.state_lock = hs.threading.RLock()
+        self.d = d
+
+    def stub_evaluate(self, revs):
+        """evaluate() seams on the bare daemon: stubbed revenues/notices, starts recorded."""
+        starts = []
+
+        class StubChild(object):
+            def __init__(self, key):
+                self.coin = {"key": key}
+
+            def alive(self):
+                return True
+        self.d.child = StubChild("AAA")
+        self.d.revenues = lambda: dict(revs)
+        self.d.btc_price = lambda *a: None
+        self.d.units = hs.Units()
+        self.d.rev_detail = {}
+        self.d.hashrate = lambda key: 1e8
+        for name in ("announce_top", "announce_close", "announce_daily", "record_profit",
+                     "announce_new_coins", "announce_benches"):
+            setattr(self.d, name, lambda *a: None)
+        self.d.start = lambda key, reason="": starts.append(key)
+        return starts
+
+    def saved(self):
+        with open(self.d.state_path) as f:
+            return json.load(f)
+
+    def test_switch_sets_force_and_clears_candidate(self):
+        out = self.d.control({"cmd": "switch", "coin": "bbb"})
+        self.assertTrue(out["ok"])
+        self.assertEqual(self.d.state["force_coin"], "BBB")
+        self.assertTrue(self.d.state["force_pending"])
+        self.assertNotIn("candidate", self.d.state)
+        self.assertEqual(self.saved()["force_coin"], "BBB")  # persisted
+
+    def test_switch_unknown_coin(self):
+        with self.assertRaises(hs.HiveSwitchError):
+            self.d.control({"cmd": "switch", "coin": "ZZZ"})
+        with self.assertRaises(hs.HiveSwitchError):
+            self.d.control({"cmd": "switch"})
+        self.assertNotIn("force_coin", self.d.state)
+
+    def test_pause_blocks_apply(self):
+        self.assertTrue(hs.should_apply(self.d.state))
+        self.d.control({"cmd": "pause"})
+        self.assertTrue(self.d.state["paused"])
+        self.assertFalse(hs.should_apply(self.d.state))
+        self.assertTrue(self.saved()["paused"])
+        self.d.control({"cmd": "resume"})
+        self.assertFalse(self.d.state["paused"])
+        self.assertTrue(hs.should_apply(self.d.state))
+
+    def test_set_override_typed_and_effective(self):
+        out = self.d.control({"cmd": "set", "key": "threshold", "value": "10.5"})
+        self.assertEqual(out["key"], "threshold_pct")
+        self.assertEqual(self.d.state["overrides"], {"threshold_pct": 10.5})
+        self.assertEqual(self.d.threshold, 10.5)  # refreshed attribute the loop reads
+        self.d.control({"cmd": "set", "key": "confirm_minutes", "value": 0})
+        self.assertEqual(self.d.confirm, 0)
+        self.d.control({"cmd": "set", "key": "power_cost", "value": "0.15"})
+        self.assertAlmostEqual(self.d.power_cost, 0.15)
+        self.assertEqual(self.saved()["overrides"]["confirm_minutes"], 0)
+
+    def test_set_bad_key_and_values(self):
+        for params in ({"cmd": "set", "key": "nope", "value": 1},
+                       {"cmd": "set", "key": "threshold_pct", "value": 0},
+                       {"cmd": "set", "key": "threshold_pct", "value": -1},
+                       {"cmd": "set", "key": "threshold_pct", "value": "abc"},
+                       {"cmd": "set", "key": "confirm_minutes", "value": -1},
+                       {"cmd": "set", "key": "min_hold_minutes", "value": "1.5"},
+                       {"cmd": "set", "key": "power_cost", "value": -0.1},
+                       {"cmd": "set", "key": "power_cost"}):
+            with self.assertRaises(hs.HiveSwitchError, msg=str(params)):
+                self.d.control(params)
+        self.assertEqual(self.d.state.get("overrides", {}), {})
+
+    def test_clear_overrides_restores_config(self):
+        self.d.control({"cmd": "set", "key": "threshold_pct", "value": 99})
+        self.d.control({"cmd": "set", "key": "power_cost", "value": 0.2})
+        out = self.d.control({"cmd": "clear_overrides"})
+        self.assertEqual(out["overrides"], {})
+        self.assertEqual(self.d.state["overrides"], {})
+        self.assertEqual((self.d.threshold, self.d.power_cost), (5.0, 0.0))
+        self.assertEqual(self.saved()["overrides"], {})
+
+    def test_ban_unban(self):
+        self.d.ban = {"CFG"}  # config ban unions with the runtime list
+        out = self.d.control({"cmd": "ban", "coin": "bbb"})
+        self.assertEqual(self.d.state["banned_runtime"], ["BBB"])
+        self.assertEqual(out["banned"], ["BBB", "CFG"])
+        self.d.control({"cmd": "ban", "coin": "BBB"})  # no duplicate
+        self.assertEqual(self.d.state["banned_runtime"], ["BBB"])
+        self.d.control({"cmd": "unban", "coin": "BBB"})
+        self.assertEqual(self.d.state["banned_runtime"], [])
+        self.assertEqual(self.saved()["banned_runtime"], [])
+
+    def test_ban_unknown_and_current_does_not_force(self):
+        with self.assertRaises(hs.HiveSwitchError):
+            self.d.control({"cmd": "ban", "coin": "ZZZ"})
+        self.d.control({"cmd": "ban", "coin": "AAA"})  # the coin being mined: no switch by itself
+        self.assertIn("AAA", self.d.state["banned_runtime"])
+        self.assertNotIn("force_coin", self.d.state)
+
+    def test_token_helper(self):
+        self.assertTrue(self.d.agent_token_ok({}))  # no token configured: open (loopback only)
+        self.d.agent_token = "s3cret"
+        self.assertFalse(self.d.agent_token_ok({}))
+        self.assertFalse(self.d.agent_token_ok({"token": "wrong"}))
+        self.assertFalse(self.d.agent_token_ok({}, "wrong"))
+        self.assertTrue(self.d.agent_token_ok({"token": "s3cret"}))
+        self.assertTrue(self.d.agent_token_ok({}, "s3cret"))
+
+    def test_report_and_status_extra(self):
+        self.d.ranking = {"t": 0, "revs": {"AAA": 1.0, "BBB": 1.2}, "btc_usd": None}
+        self.d.state["measured"] = {"AAA": {"hs": 1e8, "n": 99}}
+        self.d.oc_matches = lambda stored, key: True
+        self.d.control({"cmd": "pause"})
+        out = self.d.control({"cmd": "report"})
+        self.assertIn("AAA", out["note"])
+        self.assertIn("BBB", out["note"])
+        self.assertIn("+20.0%", out["note"])
+        self.assertTrue(out["paused"])
+        extra = self.d.status_extra()
+        self.assertEqual(extra["current"], "AAA")
+        self.assertTrue(extra["paused"])
+        self.assertEqual(extra["banned"], [])
+        self.assertEqual(extra["last_decision"], {"coin": None, "reason": None, "ts": None})
+        self.assertIn("/control", extra["endpoints"])
+        self.assertEqual(extra["endpoints"], sorted(extra["endpoints"]))
+
+    def test_unknown_cmd(self):
+        with self.assertRaises(hs.HiveSwitchError):
+            self.d.control({"cmd": "explode"})
+        with self.assertRaises(hs.HiveSwitchError):
+            self.d.control({})
+
+    def test_agent_token_in_extra_config(self):
+        cfg = hs.parse_simple_config("option agent_token=s3cret")
+        self.assertEqual(cfg["switch"]["agent_token"], "s3cret")
+
+    def test_switch_to_banned_coin_rejected(self):
+        self.d.control({"cmd": "ban", "coin": "BBB"})  # runtime ban
+        with self.assertRaises(hs.HiveSwitchError) as cm:
+            self.d.control({"cmd": "switch", "coin": "BBB"})
+        self.assertIn("coin BBB is banned; unban it first", str(cm.exception))
+        self.assertNotIn("force_coin", self.d.state)
+        self.d.control({"cmd": "unban", "coin": "BBB"})
+        self.assertTrue(self.d.control({"cmd": "switch", "coin": "BBB"})["ok"])
+
+    def test_evaluate_paused_holds_runtime_force_then_resume_applies(self):
+        starts = self.stub_evaluate({})
+        self.d.control({"cmd": "switch", "coin": "BBB"})
+        self.d.control({"cmd": "pause"})
+        self.d.evaluate()
+        self.assertEqual(starts, [])  # paused: the forced switch is not applied
+        self.assertEqual(self.d.state.get("force_coin"), "BBB")  # ...and stays pending
+        self.assertTrue(self.d.state.get("force_pending"))
+        self.assertNotIn("last_decision", self.d.state)  # memory only, never persisted
+        self.assertNotIn("last_decision", self.saved())
+        self.assertEqual(self.d.status_extra()["last_decision"]["coin"], None)
+        self.d.control({"cmd": "resume"})
+        self.d.evaluate()
+        self.assertEqual(starts, ["BBB"])  # resume applies the held force
+        self.assertNotIn("force_coin", self.d.state)
+
+    def test_evaluate_paused_config_force_not_applied(self):
+        starts = self.stub_evaluate({})
+        self.d.force = "BBB"  # config force_coin
+        self.d.control({"cmd": "pause"})
+        self.d.evaluate()
+        self.assertEqual(starts, [])
+        self.d.control({"cmd": "resume"})
+        self.d.evaluate()
+        self.assertEqual(starts, ["BBB"])
+
+    def test_evaluate_paused_decide_switch_not_applied(self):
+        starts = self.stub_evaluate({"AAA": 1.0, "BBB": 2.0})
+        self.d.confirm, self.d.hold = 0, 0
+        self.d.base_confirm, self.d.base_hold = 0, 0
+        self.d.state["candidate_since"] = 0
+        self.d.control({"cmd": "pause"})
+        self.d.evaluate()
+        self.assertEqual(starts, [])  # decided switch gated by pause at the evaluate seam
+        self.d.control({"cmd": "resume"})
+        self.d.evaluate()
+        self.assertEqual(starts, ["BBB"])
+
+    def test_evaluate_initial_start_allowed_while_paused(self):
+        starts = self.stub_evaluate({"AAA": 1.0, "BBB": 2.0})
+        self.d.child = None  # no miner running yet: first start is not a switch
+        self.d.state["current"] = "BBB"
+        self.d.control({"cmd": "pause"})
+        self.d.evaluate()
+        self.assertEqual(starts, ["BBB"])
+
+    def test_evaluate_runtime_banned_filtered_from_candidates(self):
+        starts = self.stub_evaluate({"AAA": 1.0, "BBB": 10.0})  # BBB would win by far
+        self.d.confirm, self.d.hold = 0, 0
+        self.d.base_confirm, self.d.base_hold = 0, 0
+        self.d.state["candidate"] = "BBB"
+        self.d.state["candidate_since"] = 0
+        self.d.control({"cmd": "ban", "coin": "BBB"})
+        self.d.evaluate()
+        self.assertEqual(starts, [])  # banned BBB excluded from decide() revenues
+        self.d.control({"cmd": "unban", "coin": "BBB"})
+        self.d.evaluate()
+        self.assertEqual(starts, ["BBB"])
+
+    def test_evaluate_override_changes_decide_outcome(self):
+        starts = self.stub_evaluate({"AAA": 1.0, "BBB": 1.2})  # +20%: over the 5% default threshold
+        self.d.confirm, self.d.hold = 0, 0
+        self.d.base_confirm, self.d.base_hold = 0, 0
+        self.d.state["candidate"] = "BBB"
+        self.d.state["candidate_since"] = 0
+        self.d.control({"cmd": "set", "key": "threshold_pct", "value": 50})
+        self.d.evaluate()
+        self.assertEqual(starts, [])  # the override reaches decide() through refresh_overrides
+        self.assertIn("threshold", self.d.last_decision["reason"])
+        self.d.control({"cmd": "clear_overrides"})
+        self.d.state["candidate"] = "BBB"
+        self.d.state["candidate_since"] = 0
+        self.d.evaluate()
+        self.assertEqual(starts, ["BBB"])
+
+    def test_http_token_get_and_post_and_bad_content_length(self):
+        import http.client
+        import socket
+        self.d.agent_token = "s3cret"
+        self.d.api_port = 0
+        srv = self.d.serve_api()
+        try:
+            port = srv.server_address[1]
+
+            def req(method=None, path=None, body=None, headers=None, raw=None):
+                if raw is not None:
+                    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+                    try:
+                        sock.sendall(raw)
+                        resp = b""
+                        while True:
+                            chunk = sock.recv(65536)
+                            if not chunk:
+                                break
+                            resp += chunk
+                        return resp.decode("utf-8", "replace")
+                    finally:
+                        sock.close()
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(method, path, body=body, headers=headers or {})
+                r = conn.getresponse()
+                data = r.read().decode("utf-8")
+                conn.close()
+                return r.status, data
+            self.assertEqual(req("GET", "/control?cmd=pause")[0], 403)  # no token
+            status, data = req("GET", "/control?cmd=pause&token=s3cret")
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(data)["paused"])
+            self.assertEqual(req("POST", "/control", body='{"cmd":"resume"}',
+                                   headers={"Content-Type": "application/json"})[0], 403)
+            status, data = req("POST", "/control", body='{"cmd":"resume"}',
+                               headers={"Content-Type": "application/json", "X-HS-Token": "s3cret"})
+            self.assertEqual(status, 200)
+            self.assertFalse(json.loads(data)["paused"])
+            bad = req(raw=b"POST /control HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n{}")
+            self.assertIn(" 400 ", bad.split("\r\n")[0])
+            missing = req(raw=b"POST /control HTTP/1.1\r\nHost: x\r\n\r\n{}")
+            self.assertIn(" 400 ", missing.split("\r\n")[0])
+            empty = req(raw=b"POST /control HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+            self.assertIn(" 400 ", empty.split("\r\n")[0])
+        finally:
+            srv.shutdown()
+
+    def test_devfee_flag_gate_and_config(self):
+        cfg = hs.parse_simple_config("option devfee=on")
+        self.assertEqual(cfg["switch"]["dev_fee"], "on")
+        self.assertEqual(hs.parse_extra("{\"switch\": {\"dev_fee\": \"on\"}}")["switch"]["dev_fee"], "on")
+        # disabled (the default): the fee scheduler never starts, nothing accrues
+        self.d.in_fee = False
+        self.d.fee = hs.DevFeeLedger(self.d.state)
+        self.d.start_fee(1000.0)
+        self.assertFalse(self.d.in_fee)
+        self.d.accrue_fee(3600)
+        self.assertEqual(self.d.state["devfee"]["owed"], 0.0)
+        self.assertFalse(self.d.fee.due())
+
+    def test_cli_token_sent_as_header_not_url(self):
+        import contextlib
+        import io
+        calls = []
+        saved = hs.http_get_json
+        hs.http_get_json = lambda url, timeout=10, headers=None: calls.append((url, headers)) or {"ok": True}
+        try:
+            with mock.patch.dict(os.environ, {"HIVESWITCH_AGENT_TOKEN": "s3cret"}):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = hs.main(["--pause"])
+        finally:
+            hs.http_get_json = saved
+        self.assertEqual(code, 0)
+        url, headers = calls[0]
+        self.assertEqual(headers, {"X-HS-Token": "s3cret"})
+        self.assertNotIn("s3cret", url)
+        self.assertNotIn("token=", url)
+        # and a connection error never prints credentials
+        def boom(url, timeout=10, headers=None):
+            raise OSError("connection refused")
+        hs.http_get_json = boom
+        try:
+            with mock.patch.dict(os.environ, {"HIVESWITCH_AGENT_TOKEN": "s3cret"}):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = hs.main(["--pause"])
+        finally:
+            hs.http_get_json = saved
+        self.assertEqual(code, 1)
+        self.assertNotIn("s3cret", out.getvalue())
+
+    def test_mcp_bad_lines_do_not_crash(self):
+        import contextlib
+        import importlib.util
+        import io
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "tools", "hiveswitch-mcp.py")
+        spec = importlib.util.spec_from_file_location("hiveswitch_mcp", path)
+        mcp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mcp)
+        for line in ("null", "[]", "42", '"str"'):
+            resp = mcp.handle_line(line)
+            self.assertEqual(resp["error"]["code"], -32600, line)
+            self.assertIsNone(resp["id"])
+        self.assertEqual(mcp.handle_line("{not json")["error"]["code"], -32700)
+        self.assertEqual(mcp.handle(None)["error"]["code"], -32600)  # direct call is safe too
+        init = mcp.handle_line('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}')
+        self.assertIn("result", init)
+        # the stdio loop survives bad lines and still answers afterwards
+        feed = io.StringIO('null\n{bad json\n{"jsonrpc":"2.0","id":7,"method":"ping"}\n')
+        out = io.StringIO()
+        with mock.patch.object(mcp.sys, "stdin", feed), contextlib.redirect_stdout(out):
+            self.assertEqual(mcp.main(), 0)
+        replies = [json.loads(x) for x in out.getvalue().splitlines() if x.strip()]
+        self.assertEqual([r.get("error", {}).get("code") for r in replies], [-32600, -32700, None])
+        self.assertEqual(replies[2]["id"], 7)
 
 
 if __name__ == "__main__":

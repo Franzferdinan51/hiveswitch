@@ -28,10 +28,11 @@ import tarfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSION = "1.1.17"
+VERSION = "1.2.0"
 USER_AGENT = "hiveswitch/" + VERSION
 WTM_COINS_URL = "https://whattomine.com/coins.json"
 # BTC price in USD, to show profits in $/day (first answering source wins)
@@ -45,6 +46,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("HIVESWITCH_DATA", os.path.join(os.path.dirname(HERE), "hiveswitch-data"))
 RIG_CONF = "/hive-config/rig.conf"
 CHILD_API_PORT = 40211
+API_ROUTES = ("/bench", "/bench/status", "/control", "/history", "/hiveos", "/oc", "/profit", "/status",
+              "/tune", "/tune/report")  # routes serve_api() supports (see /status "endpoints")
 
 log = logging.getLogger("hiveswitch")
 
@@ -690,6 +693,47 @@ def decide(current, revenues, state, now, threshold_pct, confirm_min, hold_min):
     return best, "%s +%.1f%% vs %s for %.0f min" % (best, gain_pct, current, waited)
 
 
+def should_apply(state):
+    """May a decide() switch be applied? No while an agent paused switching (mining continues)."""
+    return not (state or {}).get("paused")
+
+
+# Runtime overrides (cmd=set): config/alias key -> canonical key, and how the value is typed.
+OVERRIDE_KEYS = {"threshold": "threshold_pct", "threshold_pct": "threshold_pct",
+                 "confirm": "confirm_minutes", "confirm_minutes": "confirm_minutes",
+                 "hold": "min_hold_minutes", "min_hold_minutes": "min_hold_minutes",
+                 "power_cost": "power_cost"}
+OVERRIDE_FLOAT = ("threshold_pct", "power_cost")
+
+
+def parse_override_value(key, value):
+    """Validate an agent override for canonical key; returns the typed value or raises HiveSwitchError."""
+    if isinstance(value, bool) or value is None or (isinstance(value, str) and not value.strip()):
+        raise HiveSwitchError("%s: expected a number, got %r" % (key, value))
+    if key in OVERRIDE_FLOAT:
+        try:
+            v = float(str(value).replace(",", ".").strip().rstrip("$€£ "))
+        except (TypeError, ValueError):
+            raise HiveSwitchError("%s %r: expected a number" % (key, value))
+        if key == "threshold_pct" and v <= 0:
+            raise HiveSwitchError("threshold_pct %r: must be above 0" % (value,))
+        if key == "power_cost" and v < 0:
+            raise HiveSwitchError("power_cost %r: must be 0 or more" % (value,))
+        return v
+    try:
+        if isinstance(value, float):
+            if not value.is_integer():
+                raise ValueError
+            v = int(value)
+        else:
+            v = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise HiveSwitchError("%s %r: expected whole minutes" % (key, value))
+    if v < 0:
+        raise HiveSwitchError("%s %r: must be 0 or more" % (key, value))
+    return v
+
+
 # our algo name -> WhatToMine "algorithm", to pick the right coin when tickers collide
 WTM_ALGOS = {"pearlhash": "pearl", "progpow_epic": "progpow", "evrprogpow": "evrprogpow", "qhash": "qhash",
              "autolykos2": "autolykos", "kawpow": "kawpow", "etchash": "etchash", "ethash": "ethash",
@@ -806,7 +850,8 @@ SWITCH_KEYS = {"threshold": "threshold_pct", "threshold_pct": "threshold_pct", "
                "confirm_minutes": "confirm_minutes", "hold": "min_hold_minutes",
                "min_hold_minutes": "min_hold_minutes", "force": "force_coin", "force_coin": "force_coin",
                "benchmark": "benchmark", "autobench": "benchmark", "power_cost": "power_cost",
-               "electricity": "power_cost", "kwh": "power_cost"}
+               "electricity": "power_cost", "kwh": "power_cost", "agent_token": "agent_token",
+               "devfee": "dev_fee", "dev_fee": "dev_fee"}
 BOOL_KEYS = ("auto_update",)
 # HiveOS messages that can be turned off or on (GPU errors and pool failures are always sent)
 NOTIFY_KEYS = {"top": "top", "switch": "switch", "new": "new_coin", "new_coin": "new_coin",
@@ -896,6 +941,7 @@ OPTION_KEYS = {
     "threshold": ("switch", "threshold_pct"), "confirm": ("switch", "confirm_minutes"),
     "hold": ("switch", "min_hold_minutes"), "force": ("switch", "force_coin"),
     "autobench": ("switch", "benchmark"), "power_cost": ("switch", "power_cost"), "ban": ("switch", "ban"),
+    "agent_token": ("switch", "agent_token"), "devfee": ("switch", "dev_fee"), "dev_fee": ("switch", "dev_fee"),
     "autotune": ("switch", "autotune"),
     "auto_update": ("auto_update", None), "verthash_dat": ("verthash_dat", None),
     "notify": ("notify", "*"), "notify_top": ("notify", "top"), "notify_switch": ("notify", "switch"),
@@ -1297,8 +1343,10 @@ def safe_members(tar, dest):
 # IO helpers
 # --------------------------------------------------------------------------- #
 
-def http_get_json(url, timeout=20):
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+def http_get_json(url, timeout=20, headers=None):
+    req_headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    req_headers.update(headers or {})
+    req = urllib.request.Request(url, headers=req_headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -1324,10 +1372,18 @@ def load_json(path, default):
 
 
 def save_json(path, data):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp, path)
+    # unique temp per writer (pid + thread) so concurrent saves never share one .tmp file
+    tmp = "%s.tmp%d.%d" % (path, os.getpid(), threading.get_ident())
+    try:
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def hive_message(level, text):
@@ -1384,7 +1440,7 @@ def download_file(url, path, sha256=None):
 # Self-update from GitHub releases
 # --------------------------------------------------------------------------- #
 
-UPDATE_REPO = "Niko-F/hiveswitch"
+UPDATE_REPO = "Franzferdinan51/hiveswitch"  # the fork updates from its own releases, not upstream
 UPDATE_CHECK_SEC = 24 * 3600     # default: once a day (and at every start)
 UPDATE_CHECK_MIN_SEC = 3600      # auto_update=1h at most often (GitHub API: 60 requests/h per IP)
 
@@ -1393,7 +1449,7 @@ def update_interval(v):
     """auto_update value (Extra config) -> seconds between update checks, 0 = off.
     on / off, or an interval: 6h, 12h, 2d (at least 1h)."""
     if v is None:
-        return UPDATE_CHECK_SEC
+        return 0  # fork default: auto-update off unless the config explicitly sets auto_update=on (or an interval)
     try:
         return UPDATE_CHECK_SEC if to_bool(v) else 0
     except ValueError:
@@ -3055,6 +3111,7 @@ class Daemon(object):
     autotune = "off"           # option autotune (set in __init__)
 
     def __init__(self, config_path, api_port, switch_opts=None):
+        self.state_lock = threading.RLock()  # guards every self.state read/mutation and state.json saves (API thread vs loop)
         self.cfg = load_config(config_path)
         self.worker = read_worker_name()
         self.verthash_dat = self.cfg["extra"].get("verthash_dat") or None
@@ -3082,6 +3139,18 @@ class Daemon(object):
         self.threshold = float(opts.get("threshold_pct", 5))
         self.confirm = int(opts.get("confirm_minutes", 30))
         self.hold = int(opts.get("min_hold_minutes", 60))
+        # config values before agent overrides (cmd=set): refresh_overrides falls back to these
+        self.base_threshold, self.base_confirm, self.base_hold = self.threshold, self.confirm, self.hold
+        self.base_power_cost = 0.0
+        self.agent_token = str(opts.get("agent_token") or "").strip() or None
+        devfee_val = opts.get("dev_fee") if opts.get("dev_fee") is not None else opts.get("devfee")
+        try:
+            self.dev_fee_enabled = to_bool(devfee_val) if devfee_val is not None else False
+        except ValueError:
+            raise HiveSwitchError("devfee=%r: expected on or off" % (devfee_val,))
+        # fork default (deliberate change from upstream): the dev fee is OFF unless option devfee=on;
+        # enabling it restores the upstream behaviour exactly, all fee code below is unchanged
+        self.last_decision = None    # last decide() outcome, for /status and cmd=report
         self.force = (opts.get("force_coin") or "").upper() or None
         if self.force and self.force not in self.coins:
             raise HiveSwitchError("force_coin %s is not in coins (%s)" % (self.force, ", ".join(self.coins)))
@@ -3109,7 +3178,7 @@ class Daemon(object):
         self.fee = DevFeeLedger(self.state, period=DEV_FEE_PERIOD_SEC)
         if not re.match(r"^hsf[0-9a-f]{8}$", str(self.state.get("fee_worker") or "")):
             self.state["fee_worker"] = new_fee_worker()
-            save_json(self.state_path, self.state)
+            self._save_state()
         self.fee_worker = self.state["fee_worker"]
         self.in_fee = False
         self.fee_retry_at = 0
@@ -3126,6 +3195,8 @@ class Daemon(object):
                                   % (opts.get("power_cost"), cur))
         if self.power_cost < 0:
             raise HiveSwitchError("power_cost: must be 0 or more (%s/kWh)" % cur)
+        self.base_power_cost = self.power_cost
+        self.refresh_overrides()  # persisted agent overrides survive a restart
         self.share_mark = None       # (child, accepted, rejected) at the last sample
         self.rev_detail = {}         # last check: per coin gross BTC/day, rejected ratio, watts, power cost
         self.oc_by_algo = {str(k).lower(): v for k, v in (self.cfg["extra"].get("oc") or {}).items()}
@@ -3421,12 +3492,17 @@ class Daemon(object):
         hist = self.state.setdefault("history", [])
         hist.append({"t": time.time(), "from": prev, "to": key, "reason": reason})
         self.state["history"] = hist[-50:]
-        save_json(self.state_path, self.state)
+        self._save_state()
         log.info("mining %s (%s)", key, reason)
         if prev and prev != key and self.notify["switch"]:
             hive_message("info", "hiveswitch: %s -> %s (%s)" % (prev, key, reason))
 
     def evaluate(self):
+        with self._state_lock():  # state reads/mutations and the force consume below race /control otherwise
+            return self._evaluate()
+
+    def _evaluate(self):
+        self.refresh_overrides()  # agent overrides (cmd=set) apply before revenues/decide
         current = self.state.get("current") if (self.child and self.child.alive()) else None
         if current not in self.coins:
             current = None
@@ -3464,13 +3540,48 @@ class Daemon(object):
         except Exception as e:
             log.warning("benchmark notice: %s", e)
         prev = self.state.get("current")
-        if self.force:
-            target, reason = (None, "forced") if current == self.force else (self.force, "force_coin %s" % self.force)
+        # runtime bans exclude candidates (the current coin stays, so it is never forced out);
+        # config bans are already out of self.coins, hence out of revs
+        banned = set(self.effective_banned())
+        decide_revs = {k: v for k, v in revs.items() if k not in banned or k == current}
+        # an agent switch (cmd=switch) is one-shot: consume state force_coin here, like config force_coin
+        runtime_force = str(self.state.get("force_coin") or "").upper() or None
+        if runtime_force and runtime_force not in self.coins:
+            runtime_force = None
+            self.state.pop("force_coin", None)
+            self.state.pop("force_pending", None)
+        paused = not should_apply(self.state)
+        initial = current is None  # no miner running yet: the first start is not a switch, pause does not gate it
+        decided = False
+        if runtime_force and runtime_force in banned and runtime_force != current:
+            target, reason = None, "forced coin %s is banned, not switching" % runtime_force  # stays pending until unbanned
+        elif runtime_force and paused and not initial:
+            target, reason = None, "paused, holding forced switch to %s" % runtime_force  # stays pending until resume
+        elif runtime_force:
+            self.state.pop("force_coin", None)
+            self.state.pop("force_pending", None)
+            if current == runtime_force:
+                target, reason = None, "forced (already on %s)" % runtime_force
+            else:
+                target, reason = runtime_force, "force_coin %s (agent)" % runtime_force
+        elif self.force:
+            if paused and not initial and current != self.force:
+                target, reason = None, "paused, holding forced switch to %s" % self.force
+            else:
+                target, reason = (None, "forced") if current == self.force else (self.force, "force_coin %s" % self.force)
         elif current is None and prev in self.coins and revs and prev not in revs:
             # starting with no data for the coin mined before: never treat "no data" as "less profitable"
             target, reason = prev, "no profitability data for %s yet, starting on it" % prev
         else:
-            target, reason = decide(current, revs, self.state, time.time(), self.threshold, self.confirm, self.hold)
+            target, reason = decide(current, decide_revs, self.state, time.time(), self.threshold, self.confirm, self.hold)
+            decided = True
+        # memory only (self.last_decision, exposed by /status): never written into the persisted state
+        self.last_decision = {"coin": target, "reason": reason, "ts": time.time()}
+        if paused and not initial and target and target != current:
+            # the pause gate covers EVERY switch application: decide(), runtime force and config force alike
+            log.info("paused: not switching to %s (%s)", target, reason)
+            target = None
+            reason = "paused, not switching (%s)" % self.last_decision["reason"]
         if target is None and current is None:
             prev = self.state.get("current")
             target = prev if prev in self.coins else next(iter(self.coins))
@@ -3479,7 +3590,7 @@ class Daemon(object):
             self.start(target, reason)
         else:
             log.info("staying on %s: %s", current, reason)
-            save_json(self.state_path, self.state)
+            self._save_state()
 
     def bench_notice(self, key, revs, price):
         """'QUANTUS = 417.00 MH/s, 1052 W, 9.12$/day, #1 (was PRL 7.91$/day)' for the HiveOS message."""
@@ -4149,6 +4260,178 @@ class Daemon(object):
         log.info("benchmark requested: %s", ", ".join(keys))
         return list(self.bench_queue)
 
+    # -- agent control plane (/control, cmd=...) -------------------------- #
+    def _state_lock(self):
+        lock = getattr(self, "state_lock", None)
+        if lock is None:  # bare test doubles built without __init__
+            lock = self.state_lock = threading.RLock()
+        return lock
+
+    def _save_state(self):
+        with self._state_lock():
+            save_json(self.state_path, self.state)
+
+    def effective_opts(self):
+        """threshold/confirm/hold/power_cost with agent overrides (state) over the config values."""
+        ov = (self.state or {}).get("overrides") or {}
+        if not isinstance(ov, dict):
+            ov = {}
+        return {"threshold_pct": ov.get("threshold_pct", getattr(self, "base_threshold", getattr(self, "threshold", 5))),
+                "confirm_minutes": ov.get("confirm_minutes", getattr(self, "base_confirm", getattr(self, "confirm", 30))),
+                "min_hold_minutes": ov.get("min_hold_minutes", getattr(self, "base_hold", getattr(self, "hold", 60))),
+                "power_cost": ov.get("power_cost", getattr(self, "base_power_cost", getattr(self, "power_cost", 0.0)))}
+
+    def refresh_overrides(self):
+        """Re-apply state overrides to the attributes the loop and notices read."""
+        eff = self.effective_opts()
+        self.threshold = float(eff["threshold_pct"])
+        self.confirm = int(eff["confirm_minutes"])
+        self.hold = int(eff["min_hold_minutes"])
+        self.power_cost = float(eff["power_cost"])
+        return eff
+
+    def effective_banned(self):
+        """Config ban (option ban) plus runtime bans (cmd=ban), sorted."""
+        banned = set(self.ban or set()) | set((self.state or {}).get("banned_runtime") or []) | set((self.banned or {}).keys())
+        return sorted(str(b).upper() for b in banned)
+
+    def agent_token_ok(self, params=None, header_token=None):
+        """Loopback-only still applies; agent_token is defense in depth for shared rigs."""
+        token = getattr(self, "agent_token", None)
+        if not token:
+            return True
+        given = ((params or {}).get("token") or header_token or "")
+        return str(given).strip() == token
+
+    def current_coin(self):
+        child = getattr(self, "child", None)
+        if child and child.alive() and child.coin.get("key") in self.coins:
+            return child.coin["key"]
+        cur = (self.state or {}).get("current")
+        return cur if cur in self.coins else None
+
+    def report_note(self):
+        cur = self.current_coin()
+        r = self.ranking or {}
+        revs = r.get("revs") or {}
+        paused = bool((self.state or {}).get("paused"))
+        head = "mining %s" % (cur or "nothing")
+        if cur:
+            try:
+                hs = self.hashrate(cur)
+            except Exception:
+                hs = None
+            if hs:
+                head += " at %s" % fmt_hashrate(hs)
+        text = "hiveswitch %s: %s" % (VERSION, head)
+        if revs:
+            top, top_rev = max(revs.items(), key=lambda kv: kv[1])
+            if top == cur:
+                text += ", top coin is %s" % top
+            elif cur in revs and revs[cur]:
+                text += ", top %s (+%.1f%% vs %s)" % (top, (top_rev - revs[cur]) / abs(revs[cur]) * 100.0, cur)
+            else:
+                text += ", top %s" % top
+        else:
+            text += ", no profitability check yet"
+        if paused:
+            text += ", PAUSED (switching off, mining continues)"
+        return text
+
+    def status_extra(self):
+        with self._state_lock():
+            last = getattr(self, "last_decision", None) or {"coin": None, "reason": None, "ts": None}
+            return {"current": self.current_coin(), "paused": bool((self.state or {}).get("paused")),
+                    "overrides": dict((self.state or {}).get("overrides") or {}),
+                    "banned": self.effective_banned(), "last_decision": last,
+                    "endpoints": sorted(API_ROUTES)}
+
+    def control(self, params):
+        with self._state_lock():  # the HTTP thread mutates state here; the loop reads it in evaluate()
+            return self._control(params)
+
+    def _control(self, params):
+        """Agent commands (GET /control?... or POST /control JSON). params: flat dict.
+        Durable changes go to self.state and are saved; returns {"ok": True, ...}. Caller holds state_lock."""
+        params = params or {}
+        cmd = str(params.get("cmd") or "").strip().lower()
+        known = ("switch", "pause", "resume", "set", "clear_overrides", "ban", "unban", "report")
+
+        def save():
+            self._save_state()
+
+        def coin_arg(what):
+            coin = str(params.get("coin") or "").strip().upper()
+            if not coin:
+                raise HiveSwitchError("cmd=%s: coin is required" % what)
+            if coin not in self.coins and coin not in (self.banned or {}):
+                raise HiveSwitchError("unknown coin %s (coins: %s)" % (coin, ", ".join(sorted(self.coins))))
+            return coin
+
+        if cmd == "switch":
+            coin = str(params.get("coin") or "").strip().upper()
+            if not coin:
+                raise HiveSwitchError("unknown coin ? (coins: %s)" % ", ".join(sorted(self.coins)))
+            if coin in self.effective_banned():
+                raise HiveSwitchError("coin %s is banned; unban it first" % coin)
+            if coin not in self.coins:
+                raise HiveSwitchError("unknown coin %s (coins: %s)" % (coin, ", ".join(sorted(self.coins))))
+            self.state["force_coin"] = coin
+            self.state["force_pending"] = True
+            clear_candidate(self.state)
+            save()
+            log.info("agent control: switch to %s requested", coin)
+            return {"ok": True, "cmd": cmd, "coin": coin,
+                    "note": "switch to %s at the next decision tick" % coin}
+        if cmd == "pause":
+            self.state["paused"] = True
+            save()
+            return {"ok": True, "cmd": cmd, "paused": True}
+        if cmd == "resume":
+            self.state["paused"] = False
+            save()
+            return {"ok": True, "cmd": cmd, "paused": False}
+        if cmd == "set":
+            key = OVERRIDE_KEYS.get(str(params.get("key") or "").strip().lower())
+            if not key:
+                raise HiveSwitchError("set: unknown key %r (known: %s)"
+                                      % (params.get("key"), ", ".join(sorted(set(OVERRIDE_KEYS.values())))))
+            if "value" not in params or params.get("value") is None:
+                raise HiveSwitchError("set: value is required for %s" % key)
+            value = parse_override_value(key, params.get("value"))
+            self.state.setdefault("overrides", {})[key] = value
+            eff = self.refresh_overrides()
+            save()
+            return {"ok": True, "cmd": cmd, "key": key, "value": value, "overrides": dict(self.state["overrides"]),
+                    "effective": eff}
+        if cmd == "clear_overrides":
+            self.state["overrides"] = {}
+            eff = self.refresh_overrides()
+            save()
+            return {"ok": True, "cmd": cmd, "overrides": {}, "effective": eff}
+        if cmd in ("ban", "unban"):
+            coin = coin_arg(cmd) if cmd == "ban" else str(params.get("coin") or "").strip().upper()
+            if cmd == "unban":
+                if not coin:
+                    raise HiveSwitchError("cmd=unban: coin is required")
+                if coin not in self.coins and coin not in (self.banned or {}) \
+                        and coin not in (self.state.get("banned_runtime") or []):
+                    raise HiveSwitchError("unknown coin %s (coins: %s)" % (coin, ", ".join(sorted(self.coins))))
+            banned = list(self.state.get("banned_runtime") or [])
+            if cmd == "ban":
+                if coin not in banned:
+                    banned.append(coin)
+            elif coin in banned:
+                banned.remove(coin)
+            self.state["banned_runtime"] = banned
+            save()
+            return {"ok": True, "cmd": cmd, "coin": coin, "banned": self.effective_banned(),
+                    "banned_runtime": list(banned)}
+        if cmd == "report":
+            return {"ok": True, "cmd": cmd, "note": self.report_note(), "current": self.current_coin(),
+                    "paused": bool(self.state.get("paused"))}
+        raise HiveSwitchError("unknown cmd %r (known: %s)" % (cmd or "?", ", ".join(known)))
+
     AUTOTUNE_AFTER_SEC = 600  # autotune: not before the coin mined has run this long
     AUTOTUNE_NEAR = 0.7       # autotune: coins earning at least 70 % of the top one, best first
 
@@ -4250,7 +4533,7 @@ class Daemon(object):
         algo = (self.coins[key].get("algo") or "").lower()
         goal = self.tune_goal("option")
         self.state.setdefault("autotune", {})[algo] = {"t": now, "goal": goal, "coin": key}
-        save_json(self.state_path, self.state)
+        self._save_state()
         try:
             note = self.request_tune(key, None, "auto", goal=goal)
             log.info("autotune: %s", note)
@@ -4366,7 +4649,7 @@ class Daemon(object):
             log.warning("benchmark %s failed: %s (%s)", key, error, retry)
             hive_message("warning", "hiveswitch: benchmark %s failed: %s%s" % (
                 key, error, "; autobanned (--bench %s to try again)" % key if n >= self.BENCH_MAX_FAILS else ""))
-        save_json(self.state_path, self.state)
+        self._save_state()
         self.last_eval = 0  # re-evaluate profitability with the new data
         self.start(b["back"], "after benchmark", record=False)
 
@@ -4757,7 +5040,7 @@ class Daemon(object):
             if t.get("what") == "auto":
                 self.save_card_hints(t)
             self.state["tune"] = res
-            save_json(self.state_path, self.state)
+            self._save_state()
         except Exception as e:  # never stop a tuning for its report
             log.warning("OC tune: cannot save the running tuning (%s)", e)
 
@@ -4812,7 +5095,7 @@ class Daemon(object):
             hive_message("danger" if error and "reboot" in error else "warning",
                          "hiveswitch: OC tuning of %s ended: %s" % (t["key"], res["error"]))
         self.state["tune"] = res
-        save_json(self.state_path, self.state)
+        self._save_state()
         self.oc_current = None  # the configured OC goes back on at the next start
         self.last_eval = 0
         self.start(t["back"], "after OC tune", record=False)
@@ -4888,7 +5171,7 @@ class Daemon(object):
             for m in self.state["measured"].values():  # one step changes the hashrate very little
                 if isinstance(m, dict) and m.get("oc") == old_sig:
                     m["oc"] = new_sig
-        save_json(self.state_path, self.state)
+        self._save_state()
         self.oc_current = None
         self.start(key, "GPU error with the tuned OC", record=False)
         return True
@@ -4980,6 +5263,10 @@ class Daemon(object):
 
     # -- self-update ------------------------------------------------------ #
     def maybe_update(self, now):
+        with self._state_lock():
+            return self._maybe_update(now)
+
+    def _maybe_update(self, now):
         """Install a newer release if there is one. Returns True if the daemon must restart."""
         self.last_update_check = now
         if not self.auto_update:
@@ -4988,6 +5275,8 @@ class Daemon(object):
 
     # -- developer fee ---------------------------------------------------- #
     def start_fee(self, now):
+        if not getattr(self, "dev_fee_enabled", False):
+            return  # devfee off (fork default): a fee period never starts, in_fee stays False
         user_key = self.child.coin["key"]
         job = dev_fee_job(self.job(user_key), self.fee_worker)
         if job is None:  # no fee route on this coin: nothing to mine for the developer
@@ -5021,13 +5310,13 @@ class Daemon(object):
 
     def accrue_fee(self, dt):
         """Fee time accrues only while the user's coin has a fee route: none is owed on other coins."""
-        if self.has_fee(self.state.get("current")):
+        if getattr(self, "dev_fee_enabled", False) and self.has_fee(self.state.get("current")):
             self.fee.accrue(dt)
 
     def end_fee(self, reason):
         self.in_fee = False
         log.info("dev fee: %s, back to %s", reason, self.fee_user_key)
-        save_json(self.state_path, self.state)
+        self._save_state()
         self.start(self.fee_user_key, "after dev fee", record=False)
 
     def tick_fee(self, now):
@@ -5058,7 +5347,7 @@ class Daemon(object):
                 return self.end_fee("slot done (%.0f s)" % self.fee_slot)
             if now - self.fee_saved >= 60:
                 self.fee_saved = now
-                save_json(self.state_path, self.state)
+                self._save_state()
 
     def shown_key(self, child):
         """Coin shown on the HiveOS line: the user's coin during a dev fee slot."""
@@ -5125,6 +5414,51 @@ class Daemon(object):
         daemon = self
 
         class Handler(BaseHTTPRequestHandler):
+            def _send_json(self, body, status=200):
+                data = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def _control(self, params):
+                # loopback-only still applies; agent_token is defense in depth for shared rigs
+                if not daemon.agent_token_ok(params, self.headers.get("X-HS-Token")):
+                    self._send_json({"error": "bad or missing agent token (token param or X-HS-Token header)"}, 403)
+                    return
+                try:
+                    self._send_json(daemon.control(params))
+                except HiveSwitchError as e:
+                    self._send_json({"error": str(e)})
+
+            def do_POST(self):
+                path = self.path.partition("?")[0]
+                if path.rstrip("/") != "/control":
+                    self.send_error(404)
+                    return
+                raw_len = self.headers.get("Content-Length")
+                try:
+                    length = int(raw_len) if raw_len is not None else -1
+                except ValueError:
+                    length = -1
+                if length < 0 or length > 1024 * 1024:
+                    self._send_json({"error": "bad Content-Length"}, 400)
+                    return
+                raw = self.rfile.read(length) if length else b""
+                if not raw:
+                    self._send_json({"error": "POST /control: JSON body required (empty body)"}, 400)
+                    return
+                try:
+                    params = json.loads(raw.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError) as e:
+                    self._send_json({"error": "POST /control: JSON body required (%s)" % e}, 400)
+                    return
+                if not isinstance(params, dict):
+                    self._send_json({"error": "POST /control: JSON object body required"}, 400)
+                    return
+                self._control(params)
+
             def do_GET(self):
                 path, _, query = self.path.partition("?")
                 if path.rstrip("/") == "/bench/status":
@@ -5135,7 +5469,17 @@ class Daemon(object):
                     self.end_headers()
                     self.wfile.write(data)
                     return
-                if path.rstrip("/") == "/bench":
+                if path.rstrip("/") == "/control":
+                    params = {k: v[0] for k, v in urllib.parse.parse_qs(query).items()}
+                    # token may also arrive as a header; _control checks both
+                    if not daemon.agent_token_ok(params, self.headers.get("X-HS-Token")):
+                        self._send_json({"error": "bad or missing agent token (token param or X-HS-Token header)"}, 403)
+                        return
+                    try:
+                        body = daemon.control(params)
+                    except HiveSwitchError as e:
+                        body = {"error": str(e)}
+                elif path.rstrip("/") == "/bench":
                     coin = dict(kv.partition("=")[::2] for kv in query.split("&") if kv).get("coin")
                     try:
                         body = {"queued": daemon.request_bench(coin),
@@ -5180,15 +5524,18 @@ class Daemon(object):
                 elif self.path.rstrip("/") == "/hiveos":
                     body = daemon.hiveos_stats()
                 elif self.path.rstrip("/") == "/status":
-                    body = {"version": VERSION, "coins": sorted(daemon.coins),
-                            "state": {k: v for k, v in daemon.state.items() if k != "profit_hist"},
-                            "benchmark": daemon.bench and {"coin": daemon.bench["key"]},
-                            "tune": daemon.tune and {"coin": daemon.tune["key"]},
-                            "pools": {k: {"urls": c["urls"], "active": daemon.job(k)["url"]}
-                                      for k, c in daemon.coins.items()},
-                            "devfee": {"pct": DEV_FEE_PCT, "period_sec": DEV_FEE_PERIOD_SEC,
-                                       "worker": daemon.fee_worker,
-                                       "active": daemon.in_fee, "routes": DEV_FEE_ROUTES_TEXT}}
+                    with daemon._state_lock():
+                        body = {"version": VERSION, "coins": sorted(daemon.coins),
+                                "state": {k: v for k, v in daemon.state.items() if k != "profit_hist"},
+                                "benchmark": daemon.bench and {"coin": daemon.bench["key"]},
+                                "tune": daemon.tune and {"coin": daemon.tune["key"]},
+                                "pools": {k: {"urls": c["urls"], "active": daemon.job(k)["url"]}
+                                          for k, c in daemon.coins.items()},
+                                "devfee": {"enabled": getattr(daemon, "dev_fee_enabled", False),
+                                           "pct": DEV_FEE_PCT, "period_sec": DEV_FEE_PERIOD_SEC,
+                                           "worker": daemon.fee_worker,
+                                           "active": daemon.in_fee, "routes": DEV_FEE_ROUTES_TEXT},
+                                **daemon.status_extra()}
                 else:
                     self.send_error(404)
                     return
@@ -5222,12 +5569,15 @@ class Daemon(object):
         for key, c in self.coins.items():
             if len(c["urls"]) > 1:
                 log.info("%s pools: %s (backups used if the first one fails)", key, ", ".join(c["urls"]))
-        log.info("developer fee: %s%% of mining time (about %.0f s every %.0f min), mined for the hiveswitch "
-                 "developer on the coin you mine, as worker %s. Thank you for supporting the project!",
-                 DEV_FEE_PCT, DEV_FEE_PERIOD_SEC * DEV_FEE_PCT / 100, DEV_FEE_PERIOD_SEC / 60, self.fee_worker)
-        nofee = [k for k in self.coins if not self.has_fee(k)]
-        if nofee:
-            log.info("no developer fee on %s (no slot on the same coin and pool)", ", ".join(nofee))
+        if getattr(self, "dev_fee_enabled", False):
+            log.info("developer fee: %s%% of mining time (about %.0f s every %.0f min), mined for the hiveswitch "
+                     "developer on the coin you mine, as worker %s. Thank you for supporting the project!",
+                     DEV_FEE_PCT, DEV_FEE_PERIOD_SEC * DEV_FEE_PCT / 100, DEV_FEE_PERIOD_SEC / 60, self.fee_worker)
+            nofee = [k for k in self.coins if not self.has_fee(k)]
+            if nofee:
+                log.info("no developer fee on %s (no slot on the same coin and pool)", ", ".join(nofee))
+        else:
+            log.info("developer fee: off (fork default; option devfee=on to re-enable)")
         for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)):
             if sig:
                 signal.signal(sig, self.stop)
@@ -5235,7 +5585,7 @@ class Daemon(object):
             log.info("auto-update: on (checks github.com/%s %s; option auto_update=off to disable, "
                      "auto_update=6h to change how often)", UPDATE_REPO, fmt_interval(self.update_every))
         else:
-            log.info("auto-update: off")
+            log.info("auto-update: off (fork default; option auto_update=on to enable)")
         if self.maybe_update(time.time()):
             self.restart_after = True
             return
@@ -5290,7 +5640,7 @@ class Daemon(object):
                 self.child.stop()
             if self.oc_current != "hive":
                 self.set_oc({"key": "", "algo": ""})  # back to the HiveOS OC
-            save_json(self.state_path, self.state)
+            self._save_state()
             srv.shutdown()
             log.info("stopped")
 
@@ -5386,6 +5736,16 @@ def main(argv=None):
     g.add_argument("--validate", type=int, help="minutes of the final validation run for --tune (default 30)")
     g.add_argument("--keep", metavar="GPUS", help="GPU indexes left at their starting value during --tune, "
                    "e.g. 0 or 0,2")
+    g = p.add_argument_group("agent controls")
+    g.add_argument("--switch", metavar="COIN", help="force a switch to COIN now (agent control, /control)")
+    g.add_argument("--pause", action="store_true", help="pause switching (mining continues on the current coin)")
+    g.add_argument("--resume", action="store_true", help="resume switching after --pause")
+    g.add_argument("--set", metavar="KEY=VALUE", help="runtime override, e.g. --set threshold_pct=10 "
+                   "(keys: threshold_pct, confirm_minutes, min_hold_minutes, power_cost)")
+    g.add_argument("--clear-overrides", action="store_true", help="drop every --set override")
+    g.add_argument("--ban", metavar="COIN", help="never switch to COIN (runtime ban, until --unban)")
+    g.add_argument("--unban", metavar="COIN", help="lift a runtime --ban of COIN")
+    g.add_argument("--report", action="store_true", help="one-line status summary (agent control report)")
     g = p.add_argument_group("advanced")
     g.add_argument("--config", help="config file (default for --rank: the installed one)")
     g.add_argument("--api-port", type=int, default=40210, help="local API port (default 40210)")
@@ -5399,6 +5759,38 @@ def main(argv=None):
             return 1
         os.execvp("tail", ["tail", "-n", str(max(0, args.log)), "-f", LOG_FILE])
         return 0  # not reached: tail replaces this process
+    if args.switch or args.pause or args.resume or args.set or args.clear_overrides or args.ban or args.unban \
+            or args.report:
+        params = {}
+        if args.switch:
+            params = {"cmd": "switch", "coin": args.switch}
+        elif args.pause:
+            params = {"cmd": "pause"}
+        elif args.resume:
+            params = {"cmd": "resume"}
+        elif args.set:
+            if "=" not in args.set:
+                print("--set takes KEY=VALUE, e.g. --set threshold_pct=10")
+                return 2
+            k, v = args.set.split("=", 1)
+            params = {"cmd": "set", "key": k.strip(), "value": v.strip()}
+        elif args.clear_overrides:
+            params = {"cmd": "clear_overrides"}
+        elif args.ban:
+            params = {"cmd": "ban", "coin": args.ban}
+        elif args.unban:
+            params = {"cmd": "unban", "coin": args.unban}
+        else:
+            params = {"cmd": "report"}
+        token = os.environ.get("HIVESWITCH_AGENT_TOKEN")
+        url = "http://127.0.0.1:%d/control?%s" % (args.api_port, urllib.parse.urlencode(params))
+        try:
+            body = http_get_json(url, timeout=10, headers={"X-HS-Token": token} if token else None)
+        except Exception as e:  # never print a URL here: it must not carry credentials
+            print("hiveswitch is not answering on 127.0.0.1:%d/control (%s); is the miner running?" % (args.api_port, e))
+            return 1
+        print(json.dumps(body, indent=2))
+        return 1 if "error" in body else 0
     if args.status or args.hiveos:
         url = "http://127.0.0.1:%d/%s" % (args.api_port, "status" if args.status else "hiveos")
         try:
